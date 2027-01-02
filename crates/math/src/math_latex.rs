@@ -697,9 +697,9 @@ impl Lp {
             "nobreakspace" => vec![run("\u{A0}")],
             "qquad" => vec![run("\u{2003}\u{2003}")],
             "{" | "}" | "%" | "$" | "#" | "&" | "_" => {
-                // Escaped characters (a literal `#` must not number the equation).
+                // Escaped characters (literal `#` and `&` must not number or align the equation).
                 let mut r = MRun::new(c);
-                r.lit = c == "#";
+                r.lit = matches!(c, "#" | "&");
                 vec![MNode::Run(r)]
             }
             "|" => vec![run("‖")],
@@ -1155,8 +1155,14 @@ fn arg(a: &[MNode], s: &mut String, depth: usize) {
     if depth > MAX_DEPTH {
         return;
     }
-    for n in a {
-        node(n, s, depth + 1);
+    for (i, n) in a.iter().enumerate() {
+        if let MNode::Run(r) = n
+            && matches!(a.get(i + 1), Some(MNode::Run(next)) if next.lit)
+        {
+            run_node(r, s, false);
+        } else {
+            node(n, s, depth + 1);
+        }
     }
 }
 
@@ -1254,7 +1260,7 @@ fn group_chr_tex(chr: char, top: bool) -> &'static str {
 
 fn node(node: &MNode, output: &mut String, depth: usize) {
     match node {
-        MNode::Run(run) => run_node(run, output),
+        MNode::Run(run) => run_node(run, output, true),
         MNode::Frac { kind, num, den } => fraction_node(*kind, num, den, output, depth),
         MNode::Script { kind, base, sub, sup } => script_node(*kind, base, sub, sup, output, depth),
         MNode::Rad { deg, deg_hide, e } => radical_node(deg, *deg_hide, e, output, depth),
@@ -1288,7 +1294,7 @@ fn node(node: &MNode, output: &mut String, depth: usize) {
     }
 }
 
-fn run_node(run: &MRun, output: &mut String) {
+fn run_node(run: &MRun, output: &mut String, allow_func_cmd: bool) {
     let (open, close) = if run.nor {
         ("\\text{", "}")
     } else {
@@ -1300,8 +1306,8 @@ fn run_node(run: &MRun, output: &mut String) {
             (_, MScr::Monospace) => ("\\mathtt{", "}"),
             (Some(MSty::Bold), _) => ("\\mathbf{", "}"),
             (Some(MSty::BoldItalic), _) => ("\\boldsymbol{", "}"),
-            (Some(MSty::Plain), _) if run.text.chars().any(char::is_alphabetic) => {
-                if FUNCTION_NAMES.contains(&run.text.as_str()) {
+            (Some(MSty::Plain), _) if run.text.chars().any(char::is_alphabetic) || run.lit => {
+                if allow_func_cmd && FUNCTION_NAMES.contains(&run.text.as_str()) {
                     output.push('\\');
                     output.push_str(&run.text);
                     output.push(' ');
@@ -1353,7 +1359,7 @@ fn script_node(kind: ScriptKind, base: &[MNode], sub: &[MNode], sup: &[MNode], o
     // An operator name takes its scripts directly (`\sin^{2}`): in braces it would no longer apply
     // to what follows it when read back.
     match base {
-        [MNode::Run(r)] if is_function_name(r) => run_node(r, output),
+        [MNode::Run(r)] if is_function_name(r) => run_node(r, output, true),
         _ => braced(base, output, depth),
     }
     if matches!(kind, ScriptKind::Sub | ScriptKind::SubSup) {
@@ -1524,18 +1530,21 @@ fn emit_tag(tail: &str, output: &mut String) {
 }
 
 fn emit_aligned_nodes(row: &[MNode], output: &mut String, depth: usize) {
-    for child_node in row {
+    for (i, child_node) in row.iter().enumerate() {
+        let next_is_lit = matches!(row.get(i + 1), Some(MNode::Run(next)) if next.lit);
         match child_node {
             MNode::Run(run) if !run.lit && !run.nor && run.text.contains('&') => {
-                for (index, part) in run.text.split('&').enumerate() {
+                let parts: Vec<&str> = run.text.split('&').collect();
+                for (index, part) in parts.iter().enumerate() {
                     if index > 0 {
                         output.push('&');
                     }
                     let mut piece = run.clone();
-                    piece.text = part.to_string();
-                    run_node(&piece, output);
+                    piece.text = (*part).to_string();
+                    run_node(&piece, output, !(index + 1 == parts.len() && next_is_lit));
                 }
             }
+            MNode::Run(run) => run_node(run, output, !next_is_lit),
             other => node(other, output, depth + 1),
         }
     }
@@ -2025,6 +2034,40 @@ mod tests {
         let bare_tex = to_latex(&bare_fn);
         assert_eq!(bare_tex, r"\sin \tag{1}");
         assert_eq!(parse_latex_checked(&bare_tex), Ok(bare_fn), "bare fn round-trip via {bare_tex}");
+    }
+
+    #[test]
+    fn escaped_amp_stays_literal_in_numbered_and_aligned_rows() {
+        // Escaped `\&` in a numbered one-line equation stays literal (`lit = true`) instead of becoming an alignment tab.
+        let single = parse_latex_checked(r"x\&y\tag{1}").expect("checked escaped amp");
+        let [MNode::EqArr { rows }] = &single[..] else { panic!("{single:#?}") };
+        assert!(rows[0].iter().any(|n| matches!(n, MNode::Run(r) if r.lit && r.text == "&")), "{single:#?}");
+        let single_tex = to_latex(&single);
+        assert_eq!(single_tex, r"x\&y\tag{1}");
+        assert_eq!(parse_latex_checked(&single_tex), Ok(single), "round-trip via {single_tex}");
+
+        // A row with both a real `&` alignment tab (lit = false) and an escaped `\&` (lit = true) keeps each distinct.
+        for (input, expected_tex) in [
+            (r"\begin{align}a\&b &= c\tag{1}\\d &= e\end{align}", r"\begin{align*}a\&b&=c\tag{1}\\d&=e\end{align*}"),
+            (r"\begin{aligned}a\&b &= c\end{aligned}", r"\begin{aligned}a\&b&=c\end{aligned}"),
+        ] {
+            let nodes = parse_latex_checked(input).expect("checked aligned escaped amp");
+            let tex = to_latex(&nodes);
+            assert_eq!(tex, expected_tex, "{input}");
+            assert_eq!(parse_latex_checked(&tex), Ok(nodes), "{input} round-trip via {tex}");
+        }
+
+        // Split roman text starting with a function name (e.g. `\mathrm{sin\&x}`, `\mathrm{sin\#x}`) stays roman instead of becoming `Func`.
+        for input in [r"\mathrm{sin\&x}", r"\mathrm{sin\#x}"] {
+            let nodes = parse_latex_checked(input).expect("checked split roman");
+            let tex = to_latex(&nodes);
+            assert_eq!(parse_latex_checked(&tex), Ok(nodes), "{input} round-trip via {tex}");
+        }
+        let aligned_roman = parse_latex_checked(r"\begin{align}\mathrm{sin\&x}&=1\tag{1}\\\sin\tag{2}&=2\end{align}").expect("checked aligned roman");
+        let aligned_roman_tex = to_latex(&aligned_roman);
+        assert_eq!(parse_latex_checked(&aligned_roman_tex), Ok(aligned_roman), "aligned roman round-trip via {aligned_roman_tex}");
+        assert!(aligned_roman_tex.contains(r"\mathrm{sin}"), "{aligned_roman_tex}");
+        assert!(aligned_roman_tex.contains(r"\\\sin &=2\tag{2}"), "{aligned_roman_tex}");
     }
 
     #[test]
