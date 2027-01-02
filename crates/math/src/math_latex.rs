@@ -144,7 +144,7 @@ pub fn parse_latex_checked(s: &str) -> Result<Arg, String> {
 /// The nodes, and the first input they don't carry.
 fn parse(s: &str) -> (Arg, Option<String>) {
     let (t, cut) = tokenize(s);
-    let mut p = Lp { t, i: 0, depth: 0, lost: RefCell::new(None), pending_color: None, row_tags: Some(Vec::new()) };
+    let mut p = Lp { t, i: 0, depth: 0, lost: RefCell::new(None), pending_color: None, tag_color: None, row_tags: Some(Vec::new()) };
     let mut out = Vec::new();
     while p.i < p.t.len() {
         out.extend(p.seq(false));
@@ -184,6 +184,8 @@ struct Lp {
     /// A `\color` an argument-taking command read ahead; the enclosing `seq` colours the rest of
     /// its group with it.
     pending_color: Option<Rgb>,
+    /// Active colour from enclosing `\color` / `\textcolor` scopes, applied to deferred `\tag`s.
+    tag_color: Option<Rgb>,
     /// Deferred `\tag` / `\tag*` nodes collected anywhere in the current equation row and appended
     /// after the row's content (none inside matrices or optional arguments).
     row_tags: Option<Vec<MNode>>,
@@ -210,10 +212,13 @@ impl Lp {
         }
         // A colour read ahead before this group started belongs to the group around it.
         let outer_pending = self.pending_color.take();
+        let outer_tag_color = self.tag_color;
+        let enclosing = outer_pending.or(outer_tag_color);
         while let Some(tok) = self.peek().cloned() {
             if let Some(c) = self.pending_color.take() {
                 color = Some(c);
             }
+            self.tag_color = color.or(enclosing);
             match tok {
                 Tok::Close if in_group => break,
                 Tok::Close | Tok::Amp | Tok::Row => break,
@@ -258,6 +263,7 @@ impl Lp {
         }
         self.depth -= 1;
         self.pending_color = outer_pending;
+        self.tag_color = outer_tag_color;
         // Big operators take the following term as their operand.
         nary_operands(out, self.depth)
     }
@@ -325,7 +331,7 @@ impl Lp {
             }
             toks.push(t);
         }
-        let mut p = Lp { t: toks, i: 0, depth: self.depth, lost: RefCell::new(None), pending_color: None, row_tags: None };
+        let mut p = Lp { t: toks, i: 0, depth: self.depth, lost: RefCell::new(None), pending_color: None, tag_color: None, row_tags: None };
         let a = p.seq(false);
         if let Some(lost) = p.lost.into_inner() {
             self.lose(lost);
@@ -622,7 +628,10 @@ impl Lp {
             }
             "textcolor" => {
                 let color = self.color_arg();
+                let outer = self.tag_color;
+                self.tag_color = color.or(outer);
                 let a = self.arg();
+                self.tag_color = outer;
                 paint_if_set(a, color, &self.lost)
             }
             "overline" => one(MNode::Bar { top: true, e: self.arg() }),
@@ -799,7 +808,7 @@ impl Lp {
                 self.lose("A second \\tag in the same row".into());
                 r.lit = true;
             }
-            let painted = paint_if_set(vec![MNode::Run(r)], color, &self.lost);
+            let painted = paint_if_set(vec![MNode::Run(r)], color.or(self.tag_color), &self.lost);
             if let Some(tags) = self.row_tags.as_mut() {
                 tags.extend(painted);
             }
@@ -1151,13 +1160,19 @@ pub fn to_latex(nodes: &[MNode]) -> String {
     s.trim().to_string()
 }
 
+fn is_lit_run(node: Option<&MNode>) -> bool {
+    matches!(node, Some(MNode::Run(r)) if r.lit)
+}
+
 fn arg(a: &[MNode], s: &mut String, depth: usize) {
     if depth > MAX_DEPTH {
         return;
     }
     for (i, n) in a.iter().enumerate() {
+        let prev_lit = i > 0 && is_lit_run(a.get(i - 1));
+        let next_lit = is_lit_run(a.get(i + 1));
         if let MNode::Run(r) = n
-            && matches!(a.get(i + 1), Some(MNode::Run(next)) if next.lit)
+            && (prev_lit || next_lit)
         {
             run_node(r, s, false);
         } else {
@@ -1531,7 +1546,8 @@ fn emit_tag(tail: &str, output: &mut String) {
 
 fn emit_aligned_nodes(row: &[MNode], output: &mut String, depth: usize) {
     for (i, child_node) in row.iter().enumerate() {
-        let next_is_lit = matches!(row.get(i + 1), Some(MNode::Run(next)) if next.lit);
+        let prev_lit = i > 0 && is_lit_run(row.get(i - 1));
+        let next_lit = is_lit_run(row.get(i + 1));
         match child_node {
             MNode::Run(run) if !run.lit && !run.nor && run.text.contains('&') => {
                 let parts: Vec<&str> = run.text.split('&').collect();
@@ -1541,10 +1557,11 @@ fn emit_aligned_nodes(row: &[MNode], output: &mut String, depth: usize) {
                     }
                     let mut piece = run.clone();
                     piece.text = (*part).to_string();
-                    run_node(&piece, output, !(index + 1 == parts.len() && next_is_lit));
+                    let adj_lit = (index == 0 && prev_lit) || (index + 1 == parts.len() && next_lit);
+                    run_node(&piece, output, !adj_lit);
                 }
             }
-            MNode::Run(run) => run_node(run, output, !next_is_lit),
+            MNode::Run(run) => run_node(run, output, !prev_lit && !next_lit),
             other => node(other, output, depth + 1),
         }
     }
@@ -2068,6 +2085,88 @@ mod tests {
         assert_eq!(parse_latex_checked(&aligned_roman_tex), Ok(aligned_roman), "aligned roman round-trip via {aligned_roman_tex}");
         assert!(aligned_roman_tex.contains(r"\mathrm{sin}"), "{aligned_roman_tex}");
         assert!(aligned_roman_tex.contains(r"\\\sin &=2\tag{2}"), "{aligned_roman_tex}");
+    }
+
+    #[test]
+    fn deferred_tag_inherits_enclosing_color() {
+        let red = Some(Rgb(255, 0, 0));
+        let blue = Some(Rgb(0, 0, 255));
+        let tag_colors = |src: &str| -> Vec<(String, Option<Rgb>)> {
+            let nodes = parse_latex_checked(src).expect(src);
+            let [MNode::EqArr { rows }] = nodes.as_slice() else { panic!("{src} -> {nodes:#?}") };
+            rows.iter()
+                .map(|row| {
+                    row.iter()
+                        .find_map(|n| match n {
+                            MNode::Run(r) if !r.lit && !r.nor && r.text.contains('#') => Some((r.text.clone(), r.color)),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("no tag run in {src} -> {row:#?}"))
+                })
+                .collect()
+        };
+
+        let mut failed = Vec::new();
+        let mut check = |label: &str, ok: bool, detail: String| {
+            if !ok {
+                failed.push(format!("{label}: {detail}"));
+            }
+        };
+
+        // (a) `\textcolor{red}{x\tag{1}}` -> both `x` and tag are red.
+        let a = parse_latex_checked(r"\textcolor{red}{x\tag{1}}").expect("a");
+        let [MNode::EqArr { rows: a_rows }] = a.as_slice() else { panic!("{a:#?}") };
+        check("a", a_rows[0].iter().all(|n| matches!(n, MNode::Run(r) if r.color == red)), format!("{a_rows:?}"));
+
+        // (b) `\color{red}{x\tag{1}}` -> both `x` and tag are red.
+        let b = parse_latex_checked(r"\color{red}{x\tag{1}}").expect("b");
+        let [MNode::EqArr { rows: b_rows }] = b.as_slice() else { panic!("{b:#?}") };
+        check("b", b_rows[0].iter().all(|n| matches!(n, MNode::Run(r) if r.color == red)), format!("{b_rows:?}"));
+
+        // (c) `\color{red}\frac{a\tag{1}}{b}` -> tag is red.
+        let c = tag_colors(r"\color{red}\frac{a\tag{1}}{b}")[0].1;
+        check("c", c == red, format!("got {c:?}, want {red:?}"));
+
+        // (d) `\textcolor{red}{x \textcolor{blue}{y\tag{1}}}` -> innermost colour (blue) wins.
+        let d = tag_colors(r"\textcolor{red}{x \textcolor{blue}{y\tag{1}}}")[0].1;
+        check("d", d == blue, format!("got {d:?}, want {blue:?}"));
+
+        // (e) Counter-probes: tag outside coloured group stays uncoloured.
+        let e1 = tag_colors(r"\textcolor{red}{x}\tag{1}")[0].1;
+        let e2 = tag_colors(r"{\color{red}x}\tag{1}")[0].1;
+        check("e1", e1.is_none(), format!("got {e1:?}, want None"));
+        check("e2", e2.is_none(), format!("got {e2:?}, want None"));
+
+        // (f) Multi-row align: only row 1's tag is red, row 2's tag stays uncoloured.
+        let f_tags = tag_colors(r"\begin{align}\textcolor{red}{a\tag{1}} &= b \\ c &= d \tag{2}\end{align}");
+        check("f", f_tags.len() == 2 && f_tags[0].1 == red && f_tags[1].1.is_none(), format!("{f_tags:?}"));
+
+        assert!(failed.is_empty(), "color tag mismatches:\n{}", failed.join("\n"));
+    }
+
+    #[test]
+    fn split_roman_suffix_function_name_round_trips() {
+        // (a) & (d) Upright function name after (or between) literal runs stays `\mathrm{…}`.
+        for input in [r"\mathrm{x\&sin}y", r"\mathrm{x\#sin}y", r"\mathrm{\#sin\#}y"] {
+            let nodes = parse_latex_checked(input).expect(input);
+            let tex = to_latex(&nodes);
+            assert_eq!(parse_latex_checked(&tex), Ok(nodes), "{input} round-trip via {tex}");
+        }
+
+        // (b) Same inside an `align` row.
+        let aligned = parse_latex_checked(r"\begin{align}\mathrm{x\&sin}y &= 1 \\ \mathrm{x\#sin}y &= 2\end{align}").expect("aligned");
+        let aligned_tex = to_latex(&aligned);
+        assert_eq!(parse_latex_checked(&aligned_tex), Ok(aligned), "aligned round-trip via {aligned_tex}");
+        assert!(!aligned_tex.contains(r"\sin "), "{aligned_tex}");
+
+        // (c) Counter-probes: genuine `\sin` applications remain unchanged and `\sin y` still writes `\sin`.
+        for input in [r"\sin\&y", r"\sin y", r"\#\sin y"] {
+            let nodes = parse_latex_checked(input).expect(input);
+            let tex = to_latex(&nodes);
+            assert!(tex.contains(r"\sin "), "{input} -> {tex}");
+            assert_eq!(parse_latex_checked(&tex), Ok(nodes), "{input} round-trip via {tex}");
+        }
+        assert_eq!(to_latex(&[MNode::Run(MRun::plain("sin")), MNode::Run(MRun::new("y"))]), r"\sin y");
     }
 
     #[test]
